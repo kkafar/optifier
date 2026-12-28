@@ -55,7 +55,7 @@ use syn::{
 /// - Generic parameters and lifetimes are copied as-is to the generated `Partial` struct.
 /// - Field-level visibilities are preserved.
 /// - Field attributes are not copied to the generated struct (to avoid duplicating derives/etc.).
-#[proc_macro_derive(Partial)]
+#[proc_macro_derive(Partial, attributes(__optifier_partial_derive))]
 pub fn derive_partial(item: TokenStream) -> TokenStream {
     let input = parse_macro_input!(item as DeriveInput);
 
@@ -134,19 +134,58 @@ pub fn derive_partial(item: TokenStream) -> TokenStream {
 /// struct FooPartial { /* ... */ }
 /// ```
 #[proc_macro_attribute]
-pub fn partial_derive(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    // This attribute is intentionally a no-op at expansion time.
-    // The `Partial` derive macro will read the attribute arguments
-    // from the original item via `collect_partial_derives`.
+pub fn partial_derive(attr: TokenStream, item: TokenStream) -> TokenStream {
+    // When placed after `#[derive(Partial)]`, the derive macro has already expanded and
+    // read this attribute, so returning `item` unchanged is a no-op.
+    // When placed before `#[derive(Partial)]`, forward the arguments via an inert helper
+    // attribute placed right after the derive so `derive_partial` can still read them.
+    if let Ok(mut input) = syn::parse::<DeriveInput>(item.clone())
+        && let Some(pos) = find_partial_derive_index(&input.attrs)
+    {
+        let attr = proc_macro2::TokenStream::from(attr);
+        let helper_attr: syn::Attribute = syn::parse_quote!(#[__optifier_partial_derive(#attr)]);
+        input.attrs.insert(pos + 1, helper_attr);
+        return TokenStream::from(quote! { #input });
+    }
+
     item
+}
+
+fn find_partial_derive_index(attrs: &[syn::Attribute]) -> Option<usize> {
+    attrs.iter().position(|attr| {
+        if !attr.path().is_ident("derive") {
+            return false;
+        }
+
+        let mut found = false;
+        let _ = attr.parse_nested_meta(|meta| {
+            if meta
+                .path
+                .segments
+                .last()
+                .is_some_and(|seg| seg.ident == "Partial")
+            {
+                found = true;
+            }
+            Ok(())
+        });
+        found
+    })
+}
+
+fn is_partial_derive_attr(path: &Path) -> bool {
+    path.segments.last().is_some_and(|seg| {
+        (seg.ident == "partial_derive" || seg.ident == "__optifier_partial_derive")
+            && seg.arguments.is_empty()
+    })
 }
 
 fn collect_partial_derives(input: &syn::DeriveInput) -> proc_macro2::TokenStream {
     let mut derives: Vec<proc_macro2::TokenStream> = Vec::new();
 
-    // Look for: #[optifier::partial_derive(Debug, Clone, ...)]
+    // Look for: #[partial_derive(...)] or #[optifier::partial_derive(...)]
     for attr in &input.attrs {
-        if !attr.path().is_ident("partial_derive") {
+        if !is_partial_derive_attr(attr.path()) {
             continue;
         }
 
